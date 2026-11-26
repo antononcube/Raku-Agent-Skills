@@ -81,21 +81,40 @@ RussianPoem => {
 
 Downstream nodes must tolerate a skipped branch's `Nil` result.
 
-## Iterative revision without a cyclic graph
+## Bounded iterative revision
 
-`LLM::Graph` requires an acyclic dependency graph. Model iteration as an external loop around one or more acyclic graphs:
+Use a cyclic graph when the feedback relationship itself is part of the workflow. The loop anchor holds the evolving state; it is initialized from an acyclic upstream node and must have a finite `max-iterations`.
 
 ```raku
-for ^$max-iterations {
-    $revision-graph.clear;
-    $revision-graph.eval({ text => $text });
-    my $next = $revision-graph.nodes<Finalize><result>;
-    last if !$next.defined || $next eq $text;
-    $text = $next;
-}
+my %rules =
+    Draft => {
+        eval-function => sub ($idea) { "draft:$idea" }
+    },
+    Critique => {
+        eval-function => sub ($Refine) {
+            $Refine.ends-with('!') ?? 'APPROVED' !! 'add emphasis'
+        }
+    },
+    Refine => {
+        eval-function => sub ($Refine, $Critique) {
+            $Critique eq 'APPROVED' ?? $Refine !! "$Refine!"
+        },
+        initial-value => sub ($Draft) { $Draft },
+        termination-function => sub ($Critique) { $Critique eq 'APPROVED' },
+        max-iterations => 4
+    },
+    Report => {
+        eval-function => sub ($Refine) { "report:$Refine" }
+    };
+
+my $graph = LLM::Graph.new(%rules, :!async);
+$graph.eval(idea => 'scooter');
+say $graph.nodes<Report><result>;
+say $graph.nodes<Refine><iteration-count>;
+say $graph.nodes<Refine><termination-reason>;
 ```
 
-Set a finite iteration limit and an explicit convergence condition.
+The execution order is `Draft` once, then `Refine -> Critique -> Refine` until the critic approves or the bound is reached. Do not put loop controls on `Critique`: a cycle has one anchor and one feedback point. Use an external loop only when the iterations require caller-driven changes to configuration or inputs between `.eval` calls.
 
 ## List mapping
 
@@ -104,9 +123,9 @@ Use `listable-llm-function` when one prompt should be independently applied to e
 ## Testing strategy
 
 1. Replace LLM-producing nodes with `eval-function` stubs or preassign their results.
-2. Validate `node-spec-errors` and call `create-graph`.
+2. Validate `node-spec-errors` and call `create-graph`. For cycles, verify the single anchor, positive bound, feedback path, and the initializer/terminator dependencies.
 3. Inspect edges and render a plot.
 4. Test conditional false/true paths and missing optional inputs.
-5. Test final assembly with canned structured outputs.
+5. Test final assembly with canned structured outputs. For cycles, test both early termination and `max-iterations` exhaustion, including the recorded reason and count.
 6. Only then run live model calls, ideally evaluating the smallest necessary terminal-node set.
 
